@@ -19,31 +19,11 @@ function AdminOverlay({ auth }) {
   async function loadMetrics() {
     if (!auth?.token) return;
     try {
-      const today = getTodayYMD();
-      const [sessions, pendingRes] = await Promise.all([
-        api(`/api/work-sessions/admin/list?from=${today}&to=${today}`, { token: auth.token }),
-        api("/api/manual-remarks/admin/pending-count", { token: auth.token }),
-      ]);
-
-      const rows = Array.isArray(sessions) ? sessions : [];
-
-      // Unique active employees currently working right now
-      const activeUserIds = new Set();
-      for (const r of rows) {
-        if (r.status === "active") {
-          const uid = r.userId || r.user?._id || (typeof r.user === "string" ? r.user : r._id);
-          if (uid) activeUserIds.add(String(uid));
-        }
-      }
-
-      // Total hours today across all employee work sessions
-      const totalMins = rows.reduce((acc, r) => acc + (Number(r.totalMinutes) || 0), 0);
-      const hours = (totalMins / 60).toFixed(1);
-
+      const data = await api("/api/work-sessions/admin/overlay-summary", { token: auth.token });
       setMetrics({
-        activeCount: activeUserIds.size,
-        totalHours: hours,
-        pendingCount: Number(pendingRes?.count) || 0,
+        activeCount: Number(data?.activeCount) || 0,
+        totalHours: data?.totalHours || "0.0",
+        pendingCount: Number(data?.pendingCount) || 0,
         loading: false,
       });
     } catch (err) {
@@ -60,14 +40,23 @@ function AdminOverlay({ auth }) {
 
     loadMetrics();
 
-    // Auto-refresh metrics every 15 seconds
-    const interval = setInterval(loadMetrics, 15000);
+    // Auto-refresh metrics every 30 seconds while visible
+    const interval = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      loadMetrics();
+    }, 30000);
+
+    const onVisibility = () => {
+      if (!document.hidden) loadMetrics();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
 
     // Refresh immediately whenever any employee starts, pauses, or stops work
     const offSessions = window.worktracker?.onSessionsChanged?.(() => loadMetrics());
 
     return () => {
       clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVisibility);
       if (typeof offSessions === "function") offSessions();
     };
   }, [auth?.token]);
@@ -93,9 +82,6 @@ function AdminOverlay({ auth }) {
           title={`${metrics.activeCount} employee${metrics.activeCount === 1 ? "" : "s"} currently active`}
         >
           <span className="relative flex h-2 w-2 items-center justify-center">
-            {metrics.activeCount > 0 && (
-              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
-            )}
             <span
               className={`relative inline-flex rounded-full h-2 w-2 ${
                 metrics.activeCount > 0 ? "bg-emerald-500" : "bg-slate-300"
@@ -303,6 +289,18 @@ function EmployeeOverlayWidget({ auth }) {
     }
   }
 
+  function startOverlayTicker(baseMinutes, startIso) {
+    clearTicker();
+    const baseMs = Math.max(0, (baseMinutes || 0) * 60000);
+    const startMs = new Date(startIso).getTime();
+    const tick = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      setElapsed(baseMs + Math.max(0, Date.now() - startMs));
+    };
+    tick();
+    timerRef.current = setInterval(tick, 1000);
+  }
+
   async function loadSessions(retryCount = 0) {
     setError("");
 
@@ -369,12 +367,7 @@ function EmployeeOverlayWidget({ auth }) {
         clearTicker();
 
         if (running) {
-          const baseMs = Math.max(0, (running.accumulatedMinutes || 0) * 60000);
-          const start = new Date(running.currentStart || running.createdAt).getTime();
-          const tick = () => setElapsed(baseMs + Math.max(0, Date.now() - start));
-          tick();
-          // ⚡ 1000ms cadence ensures smooth second increments with minimal CPU load
-          timerRef.current = setInterval(tick, 1000);
+          startOverlayTicker(running.accumulatedMinutes || 0, running.currentStart || running.createdAt);
         } else if (paused) {
           setElapsed(Math.max(0, (paused.totalMinutes || 0) * 60000));
         } else {
@@ -404,11 +397,7 @@ function EmployeeOverlayWidget({ auth }) {
           if (!isAlreadyRunning) {
             clearTicker();
             if (offSess.status === "active") {
-              const baseMs = Math.max(0, (offSess.accumulatedMinutes || 0) * 60000);
-              const start = new Date(offSess.currentStart || offSess.createdAt).getTime();
-              const tick = () => setElapsed(baseMs + Math.max(0, Date.now() - start));
-              tick();
-              timerRef.current = setInterval(tick, 1000);
+              startOverlayTicker(offSess.accumulatedMinutes || 0, offSess.currentStart || offSess.createdAt);
             } else if (offSess.status === "paused") {
               setElapsed(Math.max(0, (offSess.totalMinutes || offSess.accumulatedMinutes || 0) * 60000));
             }
@@ -440,15 +429,34 @@ function EmployeeOverlayWidget({ auth }) {
     return () => clearTicker();
   }, []);
 
-  // 🔄 Periodic auto-sync every 30 seconds to ensure overlay never desyncs from backend
+  // 🔄 Periodic auto-sync every 60 seconds (and on visibility restore) to keep overlay synced & recover offline state
   useEffect(() => {
     const syncInterval = setInterval(() => {
-      if (!offlineManager.isOffline()) {
+      if (typeof navigator === "undefined" || navigator.onLine) {
+        if (typeof document !== "undefined" && document.hidden && !offlineManager.isOffline()) return;
         loadSessions();
       }
-    }, 30000);
+    }, 60000);
 
-    return () => clearInterval(syncInterval);
+    const onVisibility = () => {
+      if (!document.hidden) {
+        const cur = activeSessionRef.current;
+        if (cur?.status === "active") {
+          const baseMs = Math.max(0, (cur.accumulatedMinutes || 0) * 60000);
+          const start = new Date(cur.currentStart || cur.createdAt).getTime();
+          setElapsed(baseMs + Math.max(0, Date.now() - start));
+        }
+        if (typeof navigator === "undefined" || navigator.onLine) {
+          loadSessions();
+        }
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+
+    return () => {
+      clearInterval(syncInterval);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, []);
 
   // ---------- respond to sessions:changed from WorkTimer / main window ----------
@@ -503,20 +511,26 @@ function EmployeeOverlayWidget({ auth }) {
       lastMousePosRef.current = { x: e.clientX, y: e.clientY, initialized: true };
     }
 
+    const crossLock = Number(localStorage.getItem("wt_resume_lock_until") || 0);
+    if (Date.now() < crossLock) return;
+
     if (resumeInProgressRef.current) return;
     resumeInProgressRef.current = true;
+    localStorage.setItem("wt_resume_lock_until", String(Date.now() + 3000));
     const watchdog = setTimeout(() => {
       resumeInProgressRef.current = false;
-    }, 4000);
+    }, 5000);
 
     localStorage.removeItem("wt_pause_cooldown");
     localStorage.removeItem("wt_paused_session_id");
     localStorage.removeItem("wt_auto_paused");
     localStorage.removeItem("wt_idle_paused");
+    localStorage.removeItem("wt_manual_paused");
 
     doResume().finally(() => {
       clearTimeout(watchdog);
       resumeInProgressRef.current = false;
+      localStorage.removeItem("wt_resume_lock_until");
     });
   };
 
@@ -534,7 +548,12 @@ function EmployeeOverlayWidget({ auth }) {
     // Also listen to system-level active (waking from 5-min idle), user-activity, and wake
     const offActive = window.worktracker?.onSystemActive?.(handleUserActivity);
     const offActivity = window.worktracker?.onUserActivity?.(handleUserActivity);
-    const offWake = window.worktracker?.onSystemWake?.(handleUserActivity);
+    const offWake = window.worktracker?.onSystemWake?.(() => {
+      if (localStorage.getItem("wt_manual_paused") === "1") return;
+      if (localStorage.getItem("wt_auto_paused") === "1" || localStorage.getItem("wt_idle_paused") === "1") {
+        handleUserActivity();
+      }
+    });
 
     return () => {
       window.removeEventListener("mousemove", onMove);
@@ -577,10 +596,7 @@ function EmployeeOverlayWidget({ auth }) {
       actionLockRef.current = { type: "start", tempId, session: optimisticSession };
       setActiveSession(optimisticSession);
       activeSessionRef.current = optimisticSession;
-      clearTicker();
-      const tick = () => setElapsed(Math.max(0, Date.now() - now.getTime()));
-      tick();
-      timerRef.current = setInterval(tick, 500);
+      startOverlayTicker(0, now.toISOString());
 
       try {
         const res = await api("/api/work-sessions/start", {
@@ -625,6 +641,7 @@ function EmployeeOverlayWidget({ auth }) {
       const cooldownUntil = Date.now() + 15000; // 15-second grace period
       pauseCooldownRef.current = cooldownUntil;
       localStorage.setItem("wt_pause_cooldown", String(cooldownUntil));
+      localStorage.setItem("wt_manual_paused", "1");
       const cur = activeSessionRef.current || activeSession;
       if (cur?._id) {
         localStorage.setItem("wt_paused_session_id", String(cur._id));
@@ -689,19 +706,28 @@ function EmployeeOverlayWidget({ auth }) {
       actionLockRef.current = { type: "resume", sessionId: cur._id, session: resumedSess };
       setActiveSession(resumedSess);
       activeSessionRef.current = resumedSess;
-      clearTicker();
-      const baseMs = Math.max(0, (cur.accumulatedMinutes || 0) * 60000);
-      const start = new Date(resumedSess.currentStart).getTime();
-      const tick = () => setElapsed(baseMs + Math.max(0, Date.now() - start));
-      tick();
-      timerRef.current = setInterval(tick, 500);
+      startOverlayTicker(cur.accumulatedMinutes || 0, resumedSess.currentStart);
 
       try {
-        const res = await api("/api/work-sessions/resume", {
-          method: "POST",
-          token: auth.token,
-          body: { sessionId: cur._id },
-        });
+        let res;
+        try {
+          res = await api("/api/work-sessions/resume", {
+            method: "POST",
+            token: auth.token,
+            body: { sessionId: cur._id },
+          });
+        } catch (firstErr) {
+          if (firstErr?.isOffline || firstErr?.status === 0) {
+            await new Promise((r) => setTimeout(r, 1500));
+            res = await api("/api/work-sessions/resume", {
+              method: "POST",
+              token: auth.token,
+              body: { sessionId: cur._id },
+            });
+          } else {
+            throw firstErr;
+          }
+        }
         if (res && res._id && (!cur || cur._id !== res._id)) {
           setActiveSession(res);
           activeSessionRef.current = res;
@@ -796,15 +822,12 @@ function EmployeeOverlayWidget({ auth }) {
               : "Work Tracker - Click to open"
           }
         >
-          {/* Live status dot */}
+          {/* Live status dot (static to avoid 60fps DWM transparent-window repaints) */}
           <span className="relative flex h-2 w-2 items-center justify-center shrink-0">
-            {hasRunning && !isOffline && (
-              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
-            )}
             <span
               className={`relative inline-flex rounded-full h-2 w-2 ${
                 isOffline
-                  ? "bg-amber-400 animate-pulse"
+                  ? "bg-amber-400"
                   : hasRunning
                   ? "bg-emerald-400"
                   : hasPaused

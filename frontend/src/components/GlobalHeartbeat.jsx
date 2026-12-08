@@ -10,40 +10,24 @@ export default function GlobalHeartbeat({ auth }) {
   useEffect(() => {
     if (!auth?.token) return;
 
-    // Track user interaction across both the tracker window AND the entire Windows OS
+    // In Electron desktop app, main.mjs runs an unthrottled Node-side 30s heartbeat
+    // that cannot be suspended by Chromium backgroundThrottling when minimized.
+    if (typeof window !== "undefined" && window.worktracker?.syncAuth) {
+      window.worktracker.syncAuth(auth);
+      return;
+    }
+
+    // Web browser fallback: track DOM interaction & tab visibility
     const onActivity = () => {
       lastActivityRef.current = Date.now();
       isSystemIdleRef.current = false;
     };
 
-    // 1. DOM events when app window is focused
     const events = ["mousemove", "mousedown", "keydown", "touchstart", "scroll", "focus"];
     events.forEach((ev) => window.addEventListener(ev, onActivity, { passive: true }));
 
-    // 2. OS-level events from Electron (fires when user is working in Storyline, Chrome, Word, etc.)
-    const offUserActivity = window.worktracker?.onUserActivity?.(onActivity);
-    const offSystemActive = window.worktracker?.onSystemActive?.(onActivity);
-    const offSystemIdle = window.worktracker?.onSystemIdle?.(() => {
-      isSystemIdleRef.current = true;
-    });
-
     const sendHeartbeat = async () => {
       try {
-        // In desktop Electron app: directly query Windows OS idle time
-        if (typeof window !== "undefined" && window.worktracker?.getIdleTime) {
-          try {
-            const idleSec = await window.worktracker.getIdleTime();
-            // If user touched mouse/keyboard anywhere in Windows in the last 15 minutes, keep active
-            if (typeof idleSec === "number" && idleSec < 900) {
-              lastActivityRef.current = Date.now();
-              isSystemIdleRef.current = false;
-            } else if (typeof idleSec === "number" && idleSec >= 900) {
-              isSystemIdleRef.current = true;
-            }
-          } catch { }
-        }
-
-        // Only suppress heartbeat if user has been TRULY idle across the entire computer for > 15 minutes
         const idleMs = Date.now() - lastActivityRef.current;
         if (isSystemIdleRef.current && idleMs > IDLE_TIMEOUT_MS) {
           return;
@@ -62,17 +46,21 @@ export default function GlobalHeartbeat({ auth }) {
       }
     };
 
-    // Send immediately after component starts
-    sendHeartbeat();
+    const onVisibility = () => {
+      if (!document.hidden) {
+        onActivity();
+        sendHeartbeat();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
 
+    sendHeartbeat();
     const interval = setInterval(sendHeartbeat, 30000);
 
     return () => {
       clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVisibility);
       events.forEach((ev) => window.removeEventListener(ev, onActivity));
-      if (typeof offUserActivity === "function") offUserActivity();
-      if (typeof offSystemActive === "function") offSystemActive();
-      if (typeof offSystemIdle === "function") offSystemIdle();
     };
   }, [auth?.token]);
 

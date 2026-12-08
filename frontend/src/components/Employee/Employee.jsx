@@ -128,7 +128,6 @@ export default function Employee({ auth, onLogout }) {
           {/* Center Date & Status Chip */}
           <div className="hidden md:flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-slate-50 border border-slate-200/80 text-xs font-semibold text-slate-700 shadow-2xs">
             <span className="relative flex h-2 w-2">
-              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
               <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
             </span>
             <span>Workspace Active</span>
@@ -222,13 +221,15 @@ export default function Employee({ auth, onLogout }) {
 
         {/* RIGHT CONTENT */}
         <main className="flex-1 overflow-y-auto bg-slate-50 p-3">
-          {tab === "timer" && (
+          {/* Keep WorkTimer mounted across tabs so system:sleep/idle/wake listeners never unmount */}
+          <div className={tab === "timer" ? "block" : "hidden"}>
             <WorkTimer
               auth={auth}
               initialSelectedTask={preselectedTask}
               onClearInitialTask={() => setPreselectedTask(null)}
+              isTabActive={tab === "timer"}
             />
-          )}
+          </div>
 
           {tab === "tasks" && (
             <MyTasks

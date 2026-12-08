@@ -44,6 +44,8 @@ export default function AdminDailyReport({ auth, externalPausedCount }) {
 
   // Tabs: "liveStatus" | "raw" | "company" | "project" | "user" | "paused"
   const [tab, setTab] = useState("raw");
+  const tabRef = React.useRef(tab);
+  tabRef.current = tab;
   const [tableSearch, setTableSearch] = useState("");
   const [pausedCount, setPausedCount] = useState(0);
   const [liveOnlineCount, setLiveOnlineCount] = useState(0);
@@ -90,7 +92,10 @@ export default function AdminDailyReport({ auth, externalPausedCount }) {
     // If parent provides externalPausedCount, don't duplicate polling!
     if (typeof externalPausedCount === "number") return;
     checkPausedCount();
-    const interval = setInterval(checkPausedCount, 25000);
+    const interval = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      checkPausedCount();
+    }, 25000);
     return () => clearInterval(interval);
   }, [checkPausedCount, externalPausedCount]);
 
@@ -112,7 +117,12 @@ export default function AdminDailyReport({ auth, externalPausedCount }) {
 
   useEffect(() => {
     checkLiveStatusCount();
-    const interval = setInterval(checkLiveStatusCount, 20000);
+    const interval = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      // LiveUserStatusReport already polls /live-status when that tab is open
+      if (tabRef.current === "liveStatus") return;
+      checkLiveStatusCount();
+    }, 20000);
     return () => clearInterval(interval);
   }, [checkLiveStatusCount]);
 

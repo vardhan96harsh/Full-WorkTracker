@@ -29,7 +29,11 @@ import {
   FileSpreadsheet
 } from "lucide-react";
 
-export default function WorkTimer({ auth, initialSelectedTask, onClearInitialTask }) {
+export default function WorkTimer({ auth, initialSelectedTask, onClearInitialTask, isTabActive = true }) {
+  const isTabActiveRef = useRef(isTabActive);
+  useEffect(() => {
+    isTabActiveRef.current = isTabActive;
+  }, [isTabActive]);
   // ---------------- STATES ----------------
   const [companies, setCompanies] = useState([]);
   const [categories, setCategories] = useState([]);
@@ -250,11 +254,14 @@ export default function WorkTimer({ auth, initialSelectedTask, onClearInitialTas
       ).getTime();
 
       const update = () => {
+        if (typeof document !== "undefined" && (document.hidden || !isTabActiveRef.current)) {
+          return;
+        }
         setElapsed(baseMs + Math.max(0, getSafeNow() - start));
       };
 
       update();
-      // ⚡ 500ms cadence ensures smooth second transitions without CPU/render overhead
+      // 1000ms cadence; skipped automatically when hidden or on another tab
       timerRef.current = setInterval(update, 1000);
     } else if (session?.status === "paused") {
       setElapsed(Math.max(0, (session.totalMinutes || session.accumulatedMinutes || 0) * 60000));
@@ -581,7 +588,7 @@ export default function WorkTimer({ auth, initialSelectedTask, onClearInitialTas
   // Refresh from other windows
   useEffect(() => {
     const off = window.worktracker?.onSessionsChanged?.(() => {
-      loadSessionsAndTick({ isBackground: true });
+      loadSessionsAndTickRef.current?.({ isBackground: true });
     });
     return () => {
       if (typeof off === "function") off();
@@ -593,13 +600,43 @@ export default function WorkTimer({ auth, initialSelectedTask, onClearInitialTas
     loadSessionsAndTickRef.current = loadSessionsAndTick;
   });
 
-  // 🔄 Periodic auto-sync (every 15s) in background to guarantee WorkTimer and Overlay never desync
+  // Immediately refresh live clock & sync when tab or window becomes visible
+  useEffect(() => {
+    const syncElapsedNow = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      if (!isTabActiveRef.current) return;
+      const cur = activeSessionRef.current;
+      if (cur?.status === "active") {
+        const baseMs = Math.max(0, (cur.accumulatedMinutes || 0) * 60000);
+        const start = new Date(cur.currentStart || cur.createdAt || getSafeNow()).getTime();
+        setElapsed(baseMs + Math.max(0, getSafeNow() - start));
+      }
+    };
+
+    syncElapsedNow();
+    const onVis = () => {
+      if (!document.hidden) {
+        syncElapsedNow();
+        if ((typeof navigator === "undefined" || navigator.onLine) && !loadingSessionsRef.current) {
+          loadSessionsAndTickRef.current?.({ isBackground: true });
+        }
+      }
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
+  }, [isTabActive]);
+
+  // 🔄 Periodic auto-sync (every 45s) in background to guarantee WorkTimer and Overlay never desync
   useEffect(() => {
     const syncInterval = setInterval(() => {
-      if (!offlineManager.isOffline() && !loadingSessionsRef.current) {
-        loadSessionsAndTickRef.current?.({ isBackground: true });
+      const online = typeof navigator === "undefined" || navigator.onLine;
+      if (!online || loadingSessionsRef.current) return;
+      // If hidden and already online/synced, avoid redundant background churn
+      if (typeof document !== "undefined" && document.hidden && !offlineManager.isOffline()) {
+        return;
       }
-    }, 15000);
+      loadSessionsAndTickRef.current?.({ isBackground: true });
+    }, 45000);
 
     return () => clearInterval(syncInterval);
   }, []);
@@ -687,17 +724,23 @@ export default function WorkTimer({ auth, initialSelectedTask, onClearInitialTas
     const isPaused = cur?.status === "paused" && cur?.date === todayStr;
     if (!isPaused) return;
 
-    // 🔒 2. 15-second protected grace period: prevents click/release from accidentally resuming immediately
+    // 🔒 2. 15-second protected grace period (applies ONLY to manual pause; auto-pause clears cooldown)
     const cooldown = Math.max(
       pauseCooldownRef.current || 0,
       Number(localStorage.getItem("wt_pause_cooldown")) || 0
     );
     if (Date.now() < cooldown) return;
 
+    // Cross-window deduplication lock so WorkTimer & Overlay don't race on system:active/wake
+    const crossLock = Number(localStorage.getItem("wt_resume_lock_until") || 0);
+    if (Date.now() < crossLock) return;
+
     if (resumeInProgressRef.current) return;
 
+    localStorage.setItem("wt_resume_lock_until", String(Date.now() + 3000));
     localStorage.removeItem("wt_auto_paused");
     localStorage.removeItem("wt_idle_paused");
+    localStorage.removeItem("wt_manual_paused");
     localStorage.removeItem("wt_pause_cooldown");
     localStorage.removeItem("wt_paused_session_id");
     autoPausedRef.current = false;
@@ -705,11 +748,12 @@ export default function WorkTimer({ auth, initialSelectedTask, onClearInitialTas
     resumeInProgressRef.current = true;
     const watchdog = setTimeout(() => {
       resumeInProgressRef.current = false;
-    }, 4000);
+    }, 5000);
 
     resume().finally(() => {
       clearTimeout(watchdog);
       resumeInProgressRef.current = false;
+      localStorage.removeItem("wt_resume_lock_until");
     });
   }, []);
 
@@ -750,10 +794,10 @@ export default function WorkTimer({ auth, initialSelectedTask, onClearInitialTas
     window.addEventListener("mousedown", activityHandler, { passive: true });
     window.addEventListener("wheel", activityHandler, { passive: true });
 
-    // Also listen to system-level active (waking from 5-min idle), user-activity, and wake
+    // Also listen to system-level active (waking from 5-min idle) and user-activity
+    // (system:wake is handled above so manual pauses are never auto-resumed on screen unlock)
     const offActive = window.worktracker?.onSystemActive?.(() => autoResumeOnActivity("system:active"));
     const offActivity = window.worktracker?.onUserActivity?.(() => autoResumeOnActivity("system:user-activity"));
-    const offWake = window.worktracker?.onSystemWake?.(() => autoResumeOnActivity("system:wake"));
 
     return () => {
       window.removeEventListener("mousemove", activityHandler);
@@ -762,7 +806,6 @@ export default function WorkTimer({ auth, initialSelectedTask, onClearInitialTas
       window.removeEventListener("wheel", activityHandler);
       if (typeof offActive === "function") offActive();
       if (typeof offActivity === "function") offActivity();
-      if (typeof offWake === "function") offWake();
     };
   }, [autoResumeOnActivity]);
   useEffect(() => {
@@ -980,10 +1023,18 @@ export default function WorkTimer({ auth, initialSelectedTask, onClearInitialTas
     const autoTriggered = isAuto === true;
     return enqueueSessionOp(async () => {
       setError("");
-      // ⏱️ 15-second grace period: user can safely pause and move mouse without resuming immediately
-      const cooldownUntil = Date.now() + 15000;
-      pauseCooldownRef.current = cooldownUntil;
-      localStorage.setItem("wt_pause_cooldown", String(cooldownUntil));
+      if (autoTriggered) {
+        // Auto-pause (sleep/idle) must NOT set a 15s cooldown so wake/activity can resume immediately
+        pauseCooldownRef.current = 0;
+        localStorage.removeItem("wt_pause_cooldown");
+        localStorage.removeItem("wt_manual_paused");
+      } else {
+        // ⏱️ 15-second grace period on manual pause: user can pause & move mouse away safely
+        const cooldownUntil = Date.now() + 15000;
+        pauseCooldownRef.current = cooldownUntil;
+        localStorage.setItem("wt_pause_cooldown", String(cooldownUntil));
+        localStorage.setItem("wt_manual_paused", "1");
+      }
 
       const cur = activeSessionRef.current || activeSession;
       if (cur?._id) {
@@ -1025,7 +1076,7 @@ export default function WorkTimer({ auth, initialSelectedTask, onClearInitialTas
         offlineManager.setOffline(false);
         setIsOffline(false);
         window.worktracker?.notifySessionsChanged?.();
-        loadSessionsAndTick({ isBackground: true });
+        loadSessionsAndTickRef.current?.({ isBackground: true });
       } catch (e) {
         // 🌐 OFFLINE FALLBACK: Pause session in local cache
         if (e?.isOffline || !navigator.onLine || e?.status === 0) {
@@ -1054,6 +1105,7 @@ export default function WorkTimer({ auth, initialSelectedTask, onClearInitialTas
       pauseCooldownRef.current = 0;
       localStorage.removeItem("wt_pause_cooldown");
       localStorage.removeItem("wt_paused_session_id");
+      localStorage.removeItem("wt_manual_paused");
       localStorage.removeItem("wt_auto_paused");
       localStorage.removeItem("wt_idle_paused");
       autoPausedRef.current = false;
@@ -1079,16 +1131,32 @@ export default function WorkTimer({ auth, initialSelectedTask, onClearInitialTas
       }
 
       const targetSessionId = cur?._id;
+      const resumeBody = {
+        sessionId: targetSessionId && !String(targetSessionId).startsWith("temp-") && !String(targetSessionId).startsWith("offline-")
+          ? targetSessionId
+          : undefined,
+      };
       try {
-        const res = await api("/api/work-sessions/resume", {
-          method: "POST",
-          token: auth.token,
-          body: {
-            sessionId: targetSessionId && !String(targetSessionId).startsWith("temp-") && !String(targetSessionId).startsWith("offline-")
-              ? targetSessionId
-              : undefined,
-          },
-        });
+        let res;
+        try {
+          res = await api("/api/work-sessions/resume", {
+            method: "POST",
+            token: auth.token,
+            body: resumeBody,
+          });
+        } catch (firstErr) {
+          // Retry once after 1.5s if network is still reconnecting after Modern Standby / wake
+          if (firstErr?.isOffline || firstErr?.status === 0) {
+            await new Promise((r) => setTimeout(r, 1500));
+            res = await api("/api/work-sessions/resume", {
+              method: "POST",
+              token: auth.token,
+              body: resumeBody,
+            });
+          } else {
+            throw firstErr;
+          }
+        }
 
         if (res && res._id) {
           setActiveSession(res);
@@ -1100,7 +1168,7 @@ export default function WorkTimer({ auth, initialSelectedTask, onClearInitialTas
         offlineManager.setOffline(false);
         setIsOffline(false);
         window.worktracker?.notifySessionsChanged?.();
-        loadSessionsAndTick({ isBackground: true });
+        loadSessionsAndTickRef.current?.({ isBackground: true });
       } catch (e) {
         // 🌐 OFFLINE FALLBACK: Resume session in local cache
         if (e?.isOffline || !navigator.onLine || e?.status === 0) {
@@ -1701,10 +1769,6 @@ export default function WorkTimer({ auth, initialSelectedTask, onClearInitialTas
       <div className="grid gap-4 lg:grid-cols-[1.45fr_0.85fr]">
         {/* Live Timer Deck */}
         <div className="relative rounded-3xl border border-slate-800 bg-gradient-to-br from-slate-950 via-slate-900 to-slate-950 text-white p-6 shadow-xl overflow-hidden flex flex-col justify-between">
-          {/* Subtle decorative glow */}
-          <div className="absolute top-0 right-0 -mr-16 -mt-16 w-56 h-56 rounded-full bg-blue-500/10 blur-3xl pointer-events-none" />
-          <div className="absolute bottom-0 left-0 -ml-16 -mb-16 w-56 h-56 rounded-full bg-emerald-500/10 blur-3xl pointer-events-none" />
-
           <div className="relative z-10">
             {/* Status Bar */}
             <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
@@ -1712,7 +1776,6 @@ export default function WorkTimer({ auth, initialSelectedTask, onClearInitialTas
                 {hasRunning && (
                   <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 px-3 py-1 text-xs font-bold text-emerald-300">
                     <span className="relative flex h-2 w-2">
-                      <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
                       <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-400"></span>
                     </span>
                     <span>Running Session</span>
@@ -1898,7 +1961,7 @@ export default function WorkTimer({ auth, initialSelectedTask, onClearInitialTas
                 <span
                   className={`h-1.5 w-1.5 rounded-full ${
                     hasRunning
-                      ? "bg-emerald-500 animate-pulse"
+                      ? "bg-emerald-500"
                       : hasPaused
                       ? "bg-amber-500"
                       : "bg-slate-400"
@@ -2150,7 +2213,7 @@ export default function WorkTimer({ auth, initialSelectedTask, onClearInitialTas
                             {/* Status */}
                             <td className="px-4 py-3.5">
                               {isRowActive ? (
-                                <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-100/80 border border-emerald-300 px-2.5 py-1 text-[11px] font-bold text-emerald-800 animate-pulse">
+                                <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-100/80 border border-emerald-300 px-2.5 py-1 text-[11px] font-bold text-emerald-800">
                                   <span className="h-1.5 w-1.5 rounded-full bg-emerald-600"></span>
                                   Running
                                 </span>

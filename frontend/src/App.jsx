@@ -95,6 +95,7 @@ export default function App() {
     const isLoggedIn = !!auth && !!auth.token;
     const role = (auth?.user?.role || "").toLowerCase() || null;
     window.worktracker?.setOverlayEnabled?.(isLoggedIn, role);
+    window.worktracker?.syncAuth?.(isLoggedIn ? auth : null);
   }, [auth]);
 
   // 🔄 Sync auth state whenever tokens are silently refreshed or updated across windows
@@ -115,6 +116,15 @@ export default function App() {
       }
     };
 
+    const offMainRefresh = window.worktracker?.onAuthRefreshedFromMain?.((updatedAuth) => {
+      if (updatedAuth?.token) {
+        try {
+          localStorage.setItem("auth", JSON.stringify(updatedAuth));
+        } catch {}
+        setAuth(updatedAuth);
+      }
+    });
+
     window.addEventListener("auth:refreshed", handleRefreshed);
     window.addEventListener("auth:expired", handleExpired);
     window.addEventListener("storage", handleStorage);
@@ -123,6 +133,7 @@ export default function App() {
       window.removeEventListener("auth:refreshed", handleRefreshed);
       window.removeEventListener("auth:expired", handleExpired);
       window.removeEventListener("storage", handleStorage);
+      if (typeof offMainRefresh === "function") offMainRefresh();
     };
   }, []);
 
